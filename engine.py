@@ -16,8 +16,17 @@ Key = tuple[str, str]
 
 class GameIO(Protocol):
     async def is_friend(self, user_id: str) -> bool: ...
-    async def group(self, message: str) -> None: ...
+    async def member_name(self, user_id: str) -> str: ...
+    async def group(self, message: str | list[dict[str, Any]]) -> None: ...
     async def private(self, user_id: str, message: str) -> None: ...
+
+
+def at_message(prefix: str, user_id: str, suffix: str) -> list[dict[str, Any]]:
+    return [
+        {"type": "text", "data": {"text": prefix}},
+        {"type": "at", "data": {"qq": str(user_id)}},
+        {"type": "text", "data": {"text": suffix}},
+    ]
 
 
 @dataclass(frozen=True)
@@ -99,7 +108,7 @@ class GameManager:
         if self.games.get(game.key) is game:
             del self.games[game.key]
 
-    async def _announce(self, game: Game, message: str) -> None:
+    async def _announce(self, game: Game, message: str | list[dict[str, Any]]) -> None:
         try:
             await game.io.group(message)
         except Exception:
@@ -192,8 +201,8 @@ class GameManager:
             if not game:
                 return "本群没有进行中的游戏。"
             if game.phase == "lobby":
-                return f"报名中：{len(game.players)}/{game.settings.player_count} 人。已报名：{', '.join(game.players)}"
-            return f"第 {game.round_number} 天，阶段：{game.phase}；存活：{', '.join(p for p in game.players if p in game.alive)}"
+                return f"报名中：{len(game.players)}/{game.settings.player_count} 人。"
+            return f"第 {game.round_number} 天，阶段：{game.phase}；存活 {len(game.alive)} 人。"
 
     async def end(self, key: Key) -> str:
         async with self.lock:
@@ -211,11 +220,16 @@ class GameManager:
         game.alive = set(game.players)
         wolves = [player for player in game.players if game.roles[player] == "狼人"]
         try:
+            wolf_names = {player: await self._name(game, player) for player in wolves}
             for player in game.players:
                 role = game.roles[player]
                 text = f"你在本局狼人杀中的身份：{role}。"
                 if role == "狼人":
-                    text += f" 狼人队友：{', '.join(wolves)}。"
+                    teammates = [
+                        f"{wolf_names[other]}（QQ {other}）" if wolf_names[other] != f"QQ {other}" else wolf_names[other]
+                        for other in wolves if other != player
+                    ]
+                    text += f" 狼人队友：{'、'.join(teammates)}。" if teammates else " 本局只有你一名狼人。"
                 await game.io.private(player, text)
             await self._start_night(game)
             return True
@@ -227,6 +241,13 @@ class GameManager:
             except Exception:
                 LOG.exception("Could not announce aborted deal")
             return False
+
+    async def _name(self, game: Game, user_id: str) -> str:
+        try:
+            return await game.io.member_name(user_id)
+        except Exception:
+            LOG.warning("Could not resolve group nickname for %s", user_id, exc_info=True)
+            return f"QQ {user_id}"
 
     async def _start_night(self, game: Game) -> None:
         game.round_number += 1
@@ -255,7 +276,7 @@ class GameManager:
             target = unique_top(game.wolf_votes)
             if target:
                 game.alive.remove(target)
-            result = f"昨夜 {target} 出局。" if target else "昨夜无人出局。"
+            result = at_message("昨夜 ", target, " 出局。") if target else "昨夜无人出局。"
             await self._announce(game, result)
             if await self._finish_if_won(game):
                 return
@@ -267,7 +288,7 @@ class GameManager:
             target = unique_top(game.day_votes)
             if target:
                 game.alive.remove(target)
-            await self._announce(game, f"投票结果：{target} 出局。" if target else "投票平票或无人投票，无人出局。")
+            await self._announce(game, at_message("投票结果：", target, " 出局。") if target else "投票平票或无人投票，无人出局。")
             if not await self._finish_if_won(game):
                 await self._start_night(game)
 
@@ -320,10 +341,11 @@ class GameManager:
                 if game.roles[target] == "狼人":
                     return "不能击杀狼人队友。"
                 game.wolf_votes[user_id] = target
-                result = "击杀目标已记录；夜间结束前可更改。"
+                result = f"击杀目标已记录：{await self._name(game, target)}。夜间结束前可更改。"
             else:
                 try:
-                    await game.io.private(user_id, f"查验结果：{target} 是{'狼人' if game.roles[target] == '狼人' else '好人'}。")
+                    name = await self._name(game, target)
+                    await game.io.private(user_id, f"查验结果：{name} 是{'狼人' if game.roles[target] == '狼人' else '好人'}。")
                 except Exception:
                     LOG.exception("Seer result delivery failed")
                     return "查验结果私信失败，本次行动未记录，请重试。"

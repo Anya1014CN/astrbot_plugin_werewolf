@@ -5,6 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 
+def command_parts(message: str) -> list[str]:
+    parts = message.strip().split()
+    if parts and parts[0].lstrip("/") == "狼人杀":
+        return parts[1:]
+    return parts
+
+
 def mentioned_user(message: list[Any], bot_id: str | None = None) -> str | None:
     mentions: list[str] = []
     for segment in message:
@@ -41,8 +48,29 @@ class OneBotIO:
             raise ValueError("OneBot get_friend_list did not return a list")
         return any(isinstance(friend, dict) and str(friend.get("user_id")) == str(user_id) for friend in result)
 
-    async def group(self, message: str) -> None:
+    async def member_name(self, user_id: str) -> str:
+        result = self._check_result(await self.bot.call_action(
+            "get_group_member_info",
+            group_id=int(self.group_id),
+            user_id=int(user_id),
+            no_cache=True,
+            **self.routing,
+        ))
+        if isinstance(result, dict) and "data" in result:
+            result = result["data"]
+        if not isinstance(result, dict):
+            raise ValueError("OneBot get_group_member_info did not return an object")
+        name = result.get("card") or result.get("nickname")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("OneBot group member has no nickname")
+        return name.strip()
+
+    async def group(self, message: str | list[dict[str, Any]]) -> None:
         self._check_result(await self.bot.send_group_msg(group_id=int(self.group_id), message=message, **self.routing))
 
     async def private(self, user_id: str, message: str) -> None:
-        self._check_result(await self.bot.send_private_msg(user_id=int(user_id), message=message, **self.routing))
+        self._check_result(await self.bot.send_private_msg(
+            user_id=int(user_id),
+            message=[{"type": "text", "data": {"text": message}}],
+            **self.routing,
+        ))

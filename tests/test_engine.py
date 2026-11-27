@@ -3,7 +3,7 @@ import random
 import unittest
 
 from engine import GameManager, Settings, allowed, unique_top
-from onebot import OneBotIO, mentioned_user
+from onebot import OneBotIO, command_parts, mentioned_user
 
 
 class FakeIO:
@@ -19,6 +19,9 @@ class FakeIO:
         if self.fail_friend:
             raise RuntimeError("lookup failed")
         return user_id in self.friends
+
+    async def member_name(self, user_id):
+        return f"群昵称{user_id}"
 
     async def group(self, message):
         self.groups.append(message)
@@ -66,6 +69,8 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(game.players), 4)
         self.assertEqual(game.phase, "night")
         self.assertEqual(len(self.io.privates), 4)
+        solo_wolf = next(uid for uid, role in game.roles.items() if role == "狼人")
+        self.assertIn("本局只有你一名狼人", next(text for uid, text in self.io.privates if uid == solo_wolf))
         self.assertTrue(any("已报名" in result or "报名已满" in result for result in results))
         self.assertFalse(any("身份：" in msg for msg in self.io.groups))
 
@@ -97,16 +102,35 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         village = next(uid for uid, role in game.roles.items() if role == "村民")
         self.assertIn("不能执行", await self.manager.night_action("bot", village, "狼人", seer))
         self.assertIn("查验完成", await self.manager.night_action("bot", seer, "预言家", wolf))
-        self.assertTrue(any(uid == seer and "是狼人" in msg for uid, msg in self.io.privates))
-        self.assertIn("已记录", await self.manager.night_action("bot", wolf, "狼人", village))
+        self.assertTrue(any(uid == seer and f"群昵称{wolf} 是狼人" in msg for uid, msg in self.io.privates))
+        self.assertIn(f"群昵称{village}", await self.manager.night_action("bot", wolf, "狼人", village))
         self.assertEqual(game.phase, "discussion")
         self.assertNotIn(village, game.alive)
+        night_report = next(message for message in self.io.groups if isinstance(message, list))
+        self.assertEqual(night_report[1], {"type": "at", "data": {"qq": village}})
+        self.assertFalse(any(village in segment["data"].get("text", "") for segment in night_report))
         await self.manager.advance(self.key)
         self.assertIn("只有存活", await self.manager.vote(self.key, village, wolf))
         for uid in list(game.alive):
             await self.manager.vote(self.key, uid, wolf)
         self.assertNotIn(self.key, self.manager.games)
         self.assertIn("好人阵营获胜", self.io.groups[-1])
+        vote_report = [message for message in self.io.groups if isinstance(message, list)][-1]
+        self.assertEqual(vote_report[1], {"type": "at", "data": {"qq": wolf}})
+
+    async def test_wolves_receive_other_wolf_names(self):
+        self.settings = Settings(player_count=5, wolf_count=2)
+        self.io.friends.add("5")
+        await self.manager.create(self.key, "1", self.io, self.settings)
+        for uid in ("2", "3", "4", "5"):
+            await self.manager.join(self.key, uid)
+        game = self.manager.games[self.key]
+        wolves = [uid for uid, role in game.roles.items() if role == "狼人"]
+        for wolf in wolves:
+            message = next(text for uid, text in self.io.privates if uid == wolf)
+            teammate = next(uid for uid in wolves if uid != wolf)
+            self.assertIn(f"狼人队友：群昵称{teammate}（QQ {teammate}）", message)
+            self.assertNotIn(f"群昵称{wolf}（QQ {wolf}）", message)
 
     async def test_wolf_win_and_ties_and_no_votes(self):
         game = await self.start()
@@ -175,9 +199,12 @@ class FakeBot:
     def __init__(self):
         self.calls = []
         self.friends = [{"user_id": 42}]
+        self.members = {42: {"card": "群名片", "nickname": "QQ昵称"}}
 
     async def call_action(self, action, **kwargs):
         self.calls.append((action, kwargs))
+        if action == "get_group_member_info":
+            return self.members[kwargs["user_id"]]
         return self.friends
 
     async def send_group_msg(self, **kwargs):
@@ -197,7 +224,18 @@ class OneBotTests(unittest.IsolatedAsyncioTestCase):
         await io.private("42", "secret")
         self.assertEqual(bot.calls[-1][1]["self_id"], 7)
         self.assertEqual(bot.calls[-1][1]["user_id"], 42)
+        self.assertEqual(bot.calls[-1][1]["message"], [{"type": "text", "data": {"text": "secret"}}])
         self.assertEqual(bot.calls[-2][1]["group_id"], 8)
+        self.assertEqual(await io.member_name("42"), "群名片")
+        self.assertEqual(bot.calls[-1][1]["group_id"], 8)
+        self.assertTrue(bot.calls[-1][1]["no_cache"])
+        bot.members[42]["card"] = ""
+        self.assertEqual(await io.member_name("42"), "QQ昵称")
+
+    async def test_plain_command_parts(self):
+        self.assertEqual(command_parts("狼人杀"), [])
+        self.assertEqual(command_parts("/狼人杀 查验 123 456"), ["查验", "123", "456"])
+        self.assertEqual(command_parts("创建"), ["创建"])
 
     async def test_mention_segments(self):
         self.assertEqual(mentioned_user([{"type": "at", "data": {"qq": "42"}}]), "42")

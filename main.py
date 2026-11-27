@@ -7,7 +7,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from .engine import GameManager, Settings, allowed
-from .onebot import OneBotIO, mentioned_user
+from .onebot import OneBotIO, command_parts, mentioned_user
 
 
 class WerewolfPlugin(star.Star):
@@ -43,101 +43,65 @@ class WerewolfPlugin(star.Star):
             self.config.get(f"{prefix}_blacklist", []),
         )
 
-    @filter.command_group("狼人杀")
-    def werewolf(self):
-        pass
+    @staticmethod
+    def _help() -> str:
+        return (
+            "狼人杀玩法：先加机器人好友，再在群里发送 /狼人杀 创建。发起人自动报名，"
+            "其他人发送 /狼人杀 加入；满员后机器人私发身份。\n"
+            "群里可用：/狼人杀 状态、/狼人杀 退出（报名时）、/狼人杀 投票 @玩家（白天）、"
+            "/狼人杀 结束 或 /狼人杀 重置。\n"
+            "夜间私聊机器人：狼人发 /狼人杀 刀 <目标QQ号>；预言家发 /狼人杀 查验 <目标QQ号>。"
+            "同时参加多个群时，在目标 QQ 号前加群号。"
+        )
 
-    @werewolf.command("帮助")
-    async def help(self, event: AstrMessageEvent):
-        yield event.plain_result("群内：创建、加入、退出、状态、投票 @某人、结束、重置。夜间私聊：刀/查验 <QQ号>，多群时在目标前加群号。")
-
-    @werewolf.command("创建")
-    async def create(self, event: AstrMessageEvent):
-        if not self._supported(event) or not self._is_group(event):
-            yield event.plain_result("请在 OneBot v11 群聊中使用此指令。")
-            return
-        if not self._authorized(event, "create"):
-            yield event.plain_result("你没有创建游戏的权限。")
-            return
-        try:
-            settings = Settings.from_mapping(self.config)
-        except (ValueError, TypeError) as exc:
-            yield event.plain_result(f"插件配置无效：{exc}")
-            return
-        result = await self.manager.create(self._key(event), str(event.get_sender_id()), self._io(event), settings)
+    @filter.command("狼人杀")
+    async def werewolf(self, event: AstrMessageEvent):
+        parts = command_parts(event.get_message_str())
+        result = await self._dispatch(event, parts)
         yield event.plain_result(result)
 
-    @werewolf.command("加入")
-    async def join(self, event: AstrMessageEvent):
-        if not self._supported(event) or not self._is_group(event):
-            yield event.plain_result("请在 OneBot v11 群聊中使用此指令。")
-            return
-        result = await self.manager.join(self._key(event), str(event.get_sender_id()))
-        yield event.plain_result(result)
-
-    @werewolf.command("退出")
-    async def leave(self, event: AstrMessageEvent):
-        if not self._is_group(event):
-            yield event.plain_result("请在群聊中使用此指令。")
-            return
-        yield event.plain_result(await self.manager.leave(self._key(event), str(event.get_sender_id())))
-
-    @werewolf.command("状态")
-    async def status(self, event: AstrMessageEvent):
-        if not self._is_group(event):
-            yield event.plain_result("请在群聊中使用此指令。")
-            return
-        yield event.plain_result(await self.manager.status(self._key(event)))
-
-    @werewolf.command("结束")
-    async def end(self, event: AstrMessageEvent):
-        if not self._is_group(event):
-            yield event.plain_result("请在群聊中使用此指令。")
-            return
-        if not self._authorized(event, "end"):
-            yield event.plain_result("你没有结束游戏的权限。")
-            return
-        yield event.plain_result(await self.manager.end(self._key(event)))
-
-    @werewolf.command("重置")
-    async def reset(self, event: AstrMessageEvent):
-        if not self._is_group(event):
-            yield event.plain_result("请在群聊中使用此指令。")
-            return
-        if not self._authorized(event, "end"):
-            yield event.plain_result("你没有重置游戏的权限。")
-            return
-        yield event.plain_result(await self.manager.end(self._key(event)))
-
-    @werewolf.command("投票")
-    async def vote(self, event: AstrMessageEvent):
-        if not self._is_group(event):
-            yield event.plain_result("请在群聊中投票。")
-            return
-        target = mentioned_user(event.message_obj.message, self._bot_id(event))
-        if target is None:
-            yield event.plain_result("请只 @ 一名存活玩家：/狼人杀 投票 @某人。")
-            return
-        result = await self.manager.vote(self._key(event), str(event.get_sender_id()), target)
-        yield event.plain_result(result)
-
-    async def _night(self, event: AstrMessageEvent, role: str, target: str, second: str):
-        if not self._supported(event) or self._is_group(event):
-            return "请私聊机器人提交夜间行动。"
-        if second:
-            if not target.isdecimal() or not second.isdecimal():
-                return "格式：/狼人杀 刀 <群号> <目标QQ号>（查验同理）。"
-            group_hint, user_target = target, second
-        else:
-            if not target.isdecimal():
-                return "请填写目标 QQ 号；参加多局时先填写群号。"
-            group_hint, user_target = None, target
-        return await self.manager.night_action(self._bot_id(event), str(event.get_sender_id()), role, user_target, group_hint)
-
-    @werewolf.command("刀")
-    async def wolf(self, event: AstrMessageEvent, target: str = "", second: str = ""):
-        yield event.plain_result(await self._night(event, "狼人", target, second))
-
-    @werewolf.command("查验")
-    async def seer(self, event: AstrMessageEvent, target: str = "", second: str = ""):
-        yield event.plain_result(await self._night(event, "预言家", target, second))
+    async def _dispatch(self, event: AstrMessageEvent, parts: list[str]) -> str:
+        if not parts or parts[0] == "帮助":
+            return self._help()
+        command, *args = parts
+        if not self._supported(event):
+            return "此插件仅支持 OneBot v11。"
+        group = self._is_group(event)
+        user_id = str(event.get_sender_id())
+        if command in {"刀", "查验"}:
+            if group:
+                return "请私聊机器人提交夜间行动。"
+            if len(args) not in {1, 2} or not all(arg.isdecimal() for arg in args):
+                return f"格式：/狼人杀 {command} <目标QQ号>；多群时：/狼人杀 {command} <群号> <目标QQ号>。"
+            group_hint = args[0] if len(args) == 2 else None
+            target = args[-1]
+            return await self.manager.night_action(
+                self._bot_id(event), user_id, "狼人" if command == "刀" else "预言家", target, group_hint
+            )
+        if not group:
+            return "此指令请在群聊中使用。夜间行动请私聊发送。"
+        key = self._key(event)
+        if command == "创建":
+            if not self._authorized(event, "create"):
+                return "你没有创建游戏的权限。"
+            try:
+                settings = Settings.from_mapping(self.config)
+            except (ValueError, TypeError) as exc:
+                return f"插件配置无效：{exc}"
+            return await self.manager.create(key, user_id, self._io(event), settings)
+        if command == "加入":
+            return await self.manager.join(key, user_id)
+        if command == "退出":
+            return await self.manager.leave(key, user_id)
+        if command == "状态":
+            return await self.manager.status(key)
+        if command in {"结束", "重置"}:
+            if not self._authorized(event, "end"):
+                return "你没有结束或重置游戏的权限。"
+            return await self.manager.end(key)
+        if command == "投票":
+            target = mentioned_user(event.message_obj.message, self._bot_id(event))
+            if target is None:
+                return "请只 @ 一名存活玩家：/狼人杀 投票 @某人。"
+            return await self.manager.vote(key, user_id, target)
+        return f"未知指令：{command}。\n{self._help()}"
