@@ -2,17 +2,20 @@ import asyncio
 import random
 import unittest
 
-from engine import GameManager, Settings, allowed, unique_top
+from engine import BAN_SECONDS, GameManager, Settings, allowed, unique_top
 from onebot import OneBotIO, command_parts, mentioned_user
 
 
 class FakeIO:
-    def __init__(self, friends=None, fail_friend=False, fail_private=None):
+    def __init__(self, friends=None, fail_friend=False, fail_private=None, fail_whole=False, fail_ban=False):
         self.friends = set(friends or [])
         self.fail_friend = fail_friend
         self.fail_private = fail_private
+        self.fail_whole = fail_whole
+        self.fail_ban = fail_ban
         self.groups = []
         self.privates = []
+        self.events = []
 
     async def is_friend(self, user_id):
         await asyncio.sleep(0)
@@ -25,11 +28,22 @@ class FakeIO:
 
     async def group(self, message):
         self.groups.append(message)
+        self.events.append(("group", message))
 
     async def private(self, user_id, message):
         if user_id == self.fail_private:
             raise RuntimeError("send failed")
         self.privates.append((user_id, message))
+
+    async def whole_ban(self, enabled):
+        self.events.append(("whole", enabled))
+        if enabled and self.fail_whole:
+            raise RuntimeError("whole ban failed")
+
+    async def ban(self, user_id, seconds):
+        self.events.append(("ban", user_id, seconds))
+        if seconds and self.fail_ban:
+            raise RuntimeError("ban failed")
 
 
 class EngineTests(unittest.IsolatedAsyncioTestCase):
@@ -83,6 +97,25 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.key, self.manager.games)
         self.assertIn("作废", self.io.groups[-1])
 
+    async def test_moderation_permission_failure_aborts_game(self):
+        self.io.fail_whole = True
+        await self.manager.create(self.key, "1", self.io, self.settings)
+        for uid in ("2", "3", "4"):
+            await self.manager.join(self.key, uid)
+        self.assertNotIn(self.key, self.manager.games)
+        self.assertIn("开局失败", self.io.groups[-1])
+
+    async def test_player_ban_failure_aborts_game_after_announcement(self):
+        game = await self.start()
+        wolf = next(uid for uid, role in game.roles.items() if role == "狼人")
+        victim = next(uid for uid, role in game.roles.items() if role == "村民")
+        game.wolf_votes[wolf] = victim
+        self.io.fail_ban = True
+        await self.manager.advance(self.key)
+        self.assertNotIn(self.key, self.manager.games)
+        self.assertEqual(self.io.events[-2][0], "ban")
+        self.assertIn("本局已结束", self.io.groups[-1])
+
     async def test_parallel_groups_private_routing(self):
         first = await self.start()
         second_key = ("bot", "other")
@@ -106,15 +139,24 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"群昵称{village}", await self.manager.night_action("bot", wolf, "狼人", village))
         self.assertEqual(game.phase, "discussion")
         self.assertNotIn(village, game.alive)
+        self.assertFalse(game.whole_banned)
+        self.assertEqual(game.banned, {village})
         night_report = next(message for message in self.io.groups if isinstance(message, list))
         self.assertEqual(night_report[1], {"type": "at", "data": {"qq": village}})
         self.assertFalse(any(village in segment["data"].get("text", "") for segment in night_report))
+        unmute_at = self.io.events.index(("whole", False))
+        report_at = self.io.events.index(("group", night_report))
+        ban_at = self.io.events.index(("ban", village, BAN_SECONDS))
+        self.assertLess(unmute_at, report_at)
+        self.assertLess(report_at, ban_at)
         await self.manager.advance(self.key)
         self.assertIn("只有存活", await self.manager.vote(self.key, village, wolf))
         for uid in list(game.alive):
             await self.manager.vote(self.key, uid, wolf)
         self.assertNotIn(self.key, self.manager.games)
         self.assertIn("好人阵营获胜", self.io.groups[-1])
+        self.assertIn(("ban", village, 0), self.io.events)
+        self.assertIn(("ban", wolf, 0), self.io.events)
         vote_report = [message for message in self.io.groups if isinstance(message, list)][-1]
         self.assertEqual(vote_report[1], {"type": "at", "data": {"qq": wolf}})
 
@@ -166,6 +208,16 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.shutdown()
         self.assertFalse(self.manager.games)
 
+    async def test_inactivity_and_shutdown_lift_whole_ban(self):
+        await self.start()
+        self.now = 60 * 60
+        await self.manager.expire_inactive(self.key)
+        self.assertEqual(self.io.events[-2], ("whole", False))
+        self.assertIn("自动结束", self.io.groups[-1])
+        await self.start()
+        await self.manager.shutdown()
+        self.assertEqual(self.io.events[-1], ("whole", False))
+
     async def test_stage_timer_and_day_tie(self):
         game = await self.start()
         self.assertIn("阶段：夜晚", await self.manager.status(self.key))
@@ -195,10 +247,34 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.manager.vote(self.key, voters[0], target), f"群昵称{target}：2票")
 
     async def test_end_releases_group_slot(self):
-        await self.start()
+        game = await self.start()
+        wolf = next(uid for uid, role in game.roles.items() if role == "狼人")
+        victim = next(uid for uid, role in game.roles.items() if role == "村民")
+        game.wolf_votes[wolf] = victim
+        await self.manager.advance(self.key)
         self.assertIn("已结束", await self.manager.end(self.key))
+        self.assertIn(("ban", victim, 0), self.io.events)
         self.assertNotIn(self.key, self.manager.games)
         self.assertIn("报名开始", await self.manager.create(self.key, "1", self.io, self.settings))
+
+    async def test_ending_at_night_lifts_whole_ban(self):
+        await self.start()
+        self.assertIn(("whole", True), self.io.events)
+        self.assertIn("只有本局玩家", await self.manager.end(self.key, private_user="999"))
+        self.assertIn(self.key, self.manager.games)
+        self.assertIn("已结束", await self.manager.end(self.key, private_user="1"))
+        self.assertEqual(self.io.events[-1], ("whole", False))
+
+    async def test_day_vote_announced_before_ban(self):
+        game = await self.start()
+        await self.manager.advance(self.key)
+        await self.manager.advance(self.key)
+        target = next(uid for uid, role in game.roles.items() if role == "村民")
+        game.day_votes = {game.players[0]: target}
+        await self.manager.advance(self.key)
+        report = next(message for message in reversed(self.io.groups) if isinstance(message, list))
+        self.assertEqual(report[1]["data"]["qq"], target)
+        self.assertLess(self.io.events.index(("group", report)), self.io.events.index(("ban", target, BAN_SECONDS)))
 
     async def test_config_and_access_lists(self):
         self.assertFalse(allowed("1", ["2"], []))
@@ -246,6 +322,18 @@ class OneBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bot.calls[-1][1]["no_cache"])
         bot.members[42]["card"] = ""
         self.assertEqual(await io.member_name("42"), "QQ昵称")
+
+    async def test_moderation_actions(self):
+        bot = FakeBot()
+        io = OneBotIO(bot, "7", "8")
+        await io.whole_ban(True)
+        await io.whole_ban(False)
+        await io.ban("42", BAN_SECONDS)
+        await io.ban("42", 0)
+        self.assertEqual(bot.calls[0], ("set_group_whole_ban", {"group_id": 8, "enable": True, "self_id": 7}))
+        self.assertEqual(bot.calls[1], ("set_group_whole_ban", {"group_id": 8, "enable": False, "self_id": 7}))
+        self.assertEqual(bot.calls[2], ("set_group_ban", {"group_id": 8, "user_id": 42, "duration": BAN_SECONDS, "self_id": 7}))
+        self.assertEqual(bot.calls[3], ("set_group_ban", {"group_id": 8, "user_id": 42, "duration": 0, "self_id": 7}))
 
     async def test_plain_command_parts(self):
         self.assertEqual(command_parts("狼人杀"), [])

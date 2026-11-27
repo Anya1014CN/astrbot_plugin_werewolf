@@ -74,3 +74,13 @@ class OneBotIO:
             message=[{"type": "text", "data": {"text": message}}],
             **self.routing,
         ))
+
+    async def whole_ban(self, enabled: bool) -> None:
+        self._check_result(await self.bot.call_action(
+            "set_group_whole_ban", group_id=int(self.group_id), enable=enabled, **self.routing
+        ))
+
+    async def ban(self, user_id: str, seconds: int) -> None:
+        self._check_result(await self.bot.call_action(
+            "set_group_ban", group_id=int(self.group_id), user_id=int(user_id), duration=seconds, **self.routing
+        ))

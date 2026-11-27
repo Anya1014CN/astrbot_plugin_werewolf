@@ -13,6 +13,7 @@ from typing import Any, Protocol
 LOG = logging.getLogger(__name__)
 Key = tuple[str, str]
 PHASE_LABELS = {"night": "夜晚", "discussion": "白天讨论", "vote": "白天投票"}
+BAN_SECONDS = 14 * 24 * 60 * 60
 
 
 class GameIO(Protocol):
@@ -20,6 +21,8 @@ class GameIO(Protocol):
     async def member_name(self, user_id: str) -> str: ...
     async def group(self, message: str | list[dict[str, Any]]) -> None: ...
     async def private(self, user_id: str, message: str) -> None: ...
+    async def whole_ban(self, enabled: bool) -> None: ...
+    async def ban(self, user_id: str, seconds: int) -> None: ...
 
 
 def at_message(prefix: str, user_id: str, suffix: str) -> list[dict[str, Any]]:
@@ -82,6 +85,8 @@ class Game:
     day_votes: dict[str, str] = field(default_factory=dict)
     seer_checks: set[str] = field(default_factory=set)
     last_action: float = field(default_factory=time.monotonic)
+    whole_banned: bool = False
+    banned: set[str] = field(default_factory=set)
     stage_task: asyncio.Task[None] | None = None
     idle_task: asyncio.Task[None] | None = None
 
@@ -103,17 +108,41 @@ class GameManager:
         if task and task is not asyncio.current_task() and not task.done():
             task.cancel()
 
-    def _close(self, game: Game) -> None:
+    async def _cleanup(self, game: Game) -> bool:
+        if game.whole_banned:
+            try:
+                await game.io.whole_ban(False)
+                game.whole_banned = False
+            except Exception:
+                LOG.exception("Could not lift whole-group ban for %s", game.key)
+        for user_id in list(game.banned):
+            try:
+                await game.io.ban(user_id, 0)
+                game.banned.discard(user_id)
+            except Exception:
+                LOG.exception("Could not unban %s in %s", user_id, game.key)
+        return not game.whole_banned and not game.banned
+
+    async def _close(self, game: Game) -> bool:
         self._cancel(game.stage_task)
         self._cancel(game.idle_task)
         if self.games.get(game.key) is game:
             del self.games[game.key]
+        return await self._cleanup(game)
+
+    async def _whole_ban(self, game: Game, enabled: bool) -> None:
+        await game.io.whole_ban(enabled)
+        game.whole_banned = enabled
+
+    async def _ban_out(self, game: Game, user_id: str) -> None:
+        await game.io.ban(user_id, BAN_SECONDS)
+        game.banned.add(user_id)
 
     async def _announce(self, game: Game, message: str | list[dict[str, Any]]) -> None:
         try:
             await game.io.group(message)
         except Exception:
-            self._close(game)
+            await self._close(game)
             raise
 
     async def _idle_timer(self, game: Game) -> None:
@@ -121,8 +150,8 @@ class GameManager:
             await asyncio.sleep(game.settings.inactivity_minutes * 60)
             async with self.lock:
                 if self.games.get(game.key) is game and self.clock() - game.last_action >= game.settings.inactivity_minutes * 60:
-                    self._close(game)
-                    await game.io.group("本局因长时间无人进行有效操作，已自动结束。")
+                    cleaned = await self._close(game)
+                    await game.io.group("本局因长时间无人进行有效操作，已自动结束。" + ("" if cleaned else " 部分禁言解除失败，请管理员手动处理。"))
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -191,7 +220,7 @@ class GameManager:
                 return "你尚未报名。"
             game.players.remove(user_id)
             if not game.players:
-                self._close(game)
+                await self._close(game)
                 return "所有玩家已退出，报名结束。"
             self._touch(game)
             return f"已退出报名，当前 {len(game.players)}/{game.settings.player_count} 人。"
@@ -205,13 +234,15 @@ class GameManager:
                 return f"报名中：{len(game.players)}/{game.settings.player_count} 人。"
             return f"第 {game.round_number} 天，阶段：{PHASE_LABELS[game.phase]}；存活 {len(game.alive)} 人。"
 
-    async def end(self, key: Key) -> str:
+    async def end(self, key: Key, private_user: str | None = None) -> str:
         async with self.lock:
             game = self.games.get(key)
             if not game:
                 return "本群没有进行中的游戏。"
-            self._close(game)
-            return "本群狼人杀已结束，可重新创建。"
+            if private_user is not None and private_user not in game.players:
+                return "只有本局玩家可以私聊结束游戏。"
+            cleaned = await self._close(game)
+            return "本群狼人杀已结束，禁言已解除，可重新创建。" if cleaned else "本群狼人杀已结束，但部分禁言解除失败；请管理员手动处理。"
 
     async def _deal(self, game: Game) -> bool:
         roles = (["狼人"] * game.settings.wolf_count + ["预言家"] * game.settings.seer_count
@@ -236,9 +267,9 @@ class GameManager:
             return True
         except Exception:
             LOG.exception("Dealing or opening night failed")
-            self._close(game)
+            await self._close(game)
             try:
-                await game.io.group("身份消息发送失败，本局已作废。已收到身份的玩家请忽略此前私信。")
+                await game.io.group("开局失败（身份私信或群禁言操作），本局已作废。已收到身份的玩家请忽略此前私信。")
             except Exception:
                 LOG.exception("Could not announce aborted deal")
             return False
@@ -254,7 +285,8 @@ class GameManager:
         game.round_number += 1
         game.wolf_votes.clear()
         game.seer_checks.clear()
-        await self._phase(game, "night", f"第 {game.round_number} 夜开始。狼人私聊 /狼人杀 刀 <QQ号>，预言家私聊 /狼人杀 查验 <QQ号>。夜间 {game.settings.night_minutes} 分钟后结束。", game.settings.night_minutes)
+        await self._whole_ban(game, True)
+        await self._phase(game, "night", f"第 {game.round_number} 夜开始，已开启全员禁言。狼人私聊 /狼人杀 刀 <QQ号>，预言家私聊 /狼人杀 查验 <QQ号>。夜间 {game.settings.night_minutes} 分钟后结束。", game.settings.night_minutes)
 
     def _winner(self, game: Game) -> str | None:
         wolves = any(game.roles[p] == "狼人" for p in game.alive)
@@ -268,20 +300,35 @@ class GameManager:
     async def _finish_if_won(self, game: Game) -> bool:
         winner = self._winner(game)
         if winner:
-            self._close(game)
-            await game.io.group(f"游戏结束，{winner}阵营获胜。")
+            cleaned = await self._close(game)
+            await game.io.group(f"游戏结束，{winner}阵营获胜。" + (" 禁言已解除。" if cleaned else " 部分禁言解除失败，请管理员手动处理。"))
         return bool(winner)
 
     async def _advance(self, game: Game) -> None:
+        try:
+            await self._advance_step(game)
+        except Exception:
+            LOG.exception("Game phase transition failed for %s", game.key)
+            if self.games.get(game.key) is game:
+                await self._close(game)
+            try:
+                await game.io.group("群禁言或游戏流程操作失败，本局已结束。若禁言尚未解除，请管理员手动处理。")
+            except Exception:
+                LOG.exception("Could not announce aborted game")
+
+    async def _advance_step(self, game: Game) -> None:
         if game.phase == "night":
+            await self._whole_ban(game, False)
             target = unique_top(game.wolf_votes)
             if target:
                 game.alive.remove(target)
             result = at_message("昨夜 ", target, " 出局。") if target else "昨夜无人出局。"
             await self._announce(game, result)
+            if target:
+                await self._ban_out(game, target)
             if await self._finish_if_won(game):
                 return
-            await self._phase(game, "discussion", f"第 {game.round_number} 天讨论开始，{game.settings.discussion_minutes} 分钟后进入投票。", game.settings.discussion_minutes)
+            await self._phase(game, "discussion", f"全员禁言已解除。第 {game.round_number} 天讨论开始，{game.settings.discussion_minutes} 分钟后进入投票。", game.settings.discussion_minutes)
         elif game.phase == "discussion":
             game.day_votes.clear()
             await self._phase(game, "vote", f"讨论结束。存活玩家请在 {game.settings.vote_minutes} 分钟内发送 /狼人杀 投票 @某人。", game.settings.vote_minutes)
@@ -290,6 +337,8 @@ class GameManager:
             if target:
                 game.alive.remove(target)
             await self._announce(game, at_message("投票结果：", target, " 出局。") if target else "投票平票或无人投票，无人出局。")
+            if target:
+                await self._ban_out(game, target)
             if not await self._finish_if_won(game):
                 await self._start_night(game)
 
@@ -304,8 +353,8 @@ class GameManager:
         async with self.lock:
             game = self.games.get(key)
             if game and self.clock() - game.last_action >= game.settings.inactivity_minutes * 60:
-                self._close(game)
-                await game.io.group("本局因长时间无人进行有效操作，已自动结束。")
+                cleaned = await self._close(game)
+                await game.io.group("本局因长时间无人进行有效操作，已自动结束。" + ("" if cleaned else " 部分禁言解除失败，请管理员手动处理。"))
 
     async def vote(self, key: Key, user_id: str, target: str) -> str:
         async with self.lock:
@@ -368,4 +417,4 @@ class GameManager:
     async def shutdown(self) -> None:
         async with self.lock:
             for game in list(self.games.values()):
-                self._close(game)
+                await self._close(game)

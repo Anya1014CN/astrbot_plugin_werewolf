@@ -51,7 +51,8 @@ class WerewolfPlugin(star.Star):
             "群里可用：/狼人杀 状态、/狼人杀 退出（报名时）、/狼人杀 投票 @玩家（白天）、"
             "/狼人杀 结束 或 /狼人杀 重置。\n"
             "夜间私聊机器人：狼人发 /狼人杀 刀 <目标QQ号>；预言家发 /狼人杀 查验 <目标QQ号>。"
-            "同时参加多个群时，在目标 QQ 号前加群号。"
+            "同时参加多个群时，在目标 QQ 号前加群号。夜晚全员禁言时，可私聊 "
+            "/狼人杀 结束 <群号>。"
         )
 
     @filter.command("狼人杀")
@@ -78,6 +79,12 @@ class WerewolfPlugin(star.Star):
             return await self.manager.night_action(
                 self._bot_id(event), user_id, "狼人" if command == "刀" else "预言家", target, group_hint
             )
+        if command in {"结束", "重置"} and not group:
+            if not self._authorized(event, "end"):
+                return "你没有结束或重置游戏的权限。"
+            if len(args) != 1 or not args[0].isdecimal():
+                return f"私聊格式：/狼人杀 {command} <群号>。"
+            return await self.manager.end((self._bot_id(event), args[0]), private_user=user_id)
         if not group:
             return "此指令请在群聊中使用。夜间行动请私聊发送。"
         key = self._key(event)
