@@ -1,0 +1,212 @@
+import asyncio
+import random
+import unittest
+
+from engine import GameManager, Settings, allowed, unique_top
+from onebot import OneBotIO, mentioned_user
+
+
+class FakeIO:
+    def __init__(self, friends=None, fail_friend=False, fail_private=None):
+        self.friends = set(friends or [])
+        self.fail_friend = fail_friend
+        self.fail_private = fail_private
+        self.groups = []
+        self.privates = []
+
+    async def is_friend(self, user_id):
+        await asyncio.sleep(0)
+        if self.fail_friend:
+            raise RuntimeError("lookup failed")
+        return user_id in self.friends
+
+    async def group(self, message):
+        self.groups.append(message)
+
+    async def private(self, user_id, message):
+        if user_id == self.fail_private:
+            raise RuntimeError("send failed")
+        self.privates.append((user_id, message))
+
+
+class EngineTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.now = 0.0
+        self.manager = GameManager(clock=lambda: self.now, rng=random.Random(3))
+        self.settings = Settings()
+        self.key = ("bot", "group")
+        self.io = FakeIO(friends={"1", "2", "3", "4"})
+
+    async def asyncTearDown(self):
+        await self.manager.shutdown()
+
+    async def start(self, key=None, io=None):
+        key = key or self.key
+        io = io or self.io
+        await self.manager.create(key, "1", io, self.settings)
+        for user_id in ("2", "3", "4"):
+            await self.manager.join(key, user_id)
+        return self.manager.games[key]
+
+    async def test_friend_check_and_single_game_per_group(self):
+        self.assertIn("添加", await self.manager.create(self.key, "9", self.io, self.settings))
+        self.assertNotIn(self.key, self.manager.games)
+        self.io.fail_friend = True
+        self.assertIn("查询失败", await self.manager.create(self.key, "1", self.io, self.settings))
+        self.io.fail_friend = False
+        await self.manager.create(self.key, "1", self.io, self.settings)
+        self.assertIn("已有游戏", await self.manager.create(self.key, "2", self.io, self.settings))
+        self.assertIn("添加", await self.manager.join(self.key, "9"))
+        self.assertEqual(self.manager.games[self.key].players, ["1"])
+
+    async def test_concurrent_join_deals_once_and_keeps_roles_private(self):
+        await self.manager.create(self.key, "1", self.io, self.settings)
+        results = await asyncio.gather(*(self.manager.join(self.key, uid) for uid in ("2", "3", "4", "4")))
+        game = self.manager.games[self.key]
+        self.assertEqual(len(game.players), 4)
+        self.assertEqual(game.phase, "night")
+        self.assertEqual(len(self.io.privates), 4)
+        self.assertTrue(any("已报名" in result or "报名已满" in result for result in results))
+        self.assertFalse(any("身份：" in msg for msg in self.io.groups))
+
+    async def test_private_send_failure_aborts_game(self):
+        self.io.fail_private = "4"
+        await self.manager.create(self.key, "1", self.io, self.settings)
+        for uid in ("2", "3"):
+            await self.manager.join(self.key, uid)
+        self.assertIn("作废", await self.manager.join(self.key, "4"))
+        self.assertNotIn(self.key, self.manager.games)
+        self.assertIn("作废", self.io.groups[-1])
+
+    async def test_parallel_groups_private_routing(self):
+        first = await self.start()
+        second_key = ("bot", "other")
+        second_io = FakeIO(friends={"1", "2", "3", "4"})
+        second = await self.start(second_key, second_io)
+        player = next(uid for uid, role in first.roles.items() if role == "狼人")
+        target = next(uid for uid, role in first.roles.items() if role == "村民")
+        self.assertIn("加群号", await self.manager.night_action("bot", player, "狼人", target))
+        self.assertIn("已记录", await self.manager.night_action("bot", player, "狼人", target, "group"))
+        self.assertEqual(first.wolf_votes[player], target)
+        self.assertEqual(second.wolf_votes, {})
+
+    async def test_night_day_vote_and_wins(self):
+        game = await self.start()
+        wolf = next(uid for uid, role in game.roles.items() if role == "狼人")
+        seer = next(uid for uid, role in game.roles.items() if role == "预言家")
+        village = next(uid for uid, role in game.roles.items() if role == "村民")
+        self.assertIn("不能执行", await self.manager.night_action("bot", village, "狼人", seer))
+        self.assertIn("查验完成", await self.manager.night_action("bot", seer, "预言家", wolf))
+        self.assertTrue(any(uid == seer and "是狼人" in msg for uid, msg in self.io.privates))
+        self.assertIn("已记录", await self.manager.night_action("bot", wolf, "狼人", village))
+        self.assertEqual(game.phase, "discussion")
+        self.assertNotIn(village, game.alive)
+        await self.manager.advance(self.key)
+        self.assertIn("只有存活", await self.manager.vote(self.key, village, wolf))
+        for uid in list(game.alive):
+            await self.manager.vote(self.key, uid, wolf)
+        self.assertNotIn(self.key, self.manager.games)
+        self.assertIn("好人阵营获胜", self.io.groups[-1])
+
+    async def test_wolf_win_and_ties_and_no_votes(self):
+        game = await self.start()
+        wolf = next(uid for uid, role in game.roles.items() if role == "狼人")
+        villagers = [uid for uid, role in game.roles.items() if role != "狼人"]
+        game.wolf_votes[wolf] = villagers[0]
+        await self.manager.advance(self.key)
+        await self.manager.advance(self.key)
+        await self.manager.advance(self.key)
+        self.assertIn("无人出局", self.io.groups[-2])
+        self.assertEqual(game.phase, "night")
+        for victim in villagers[1:]:
+            game.wolf_votes[wolf] = victim
+            await self.manager.advance(self.key)
+            if self.key not in self.manager.games:
+                break
+            await self.manager.advance(self.key)
+            await self.manager.advance(self.key)
+        self.assertNotIn(self.key, self.manager.games)
+        self.assertIn("狼人阵营获胜", self.io.groups[-1])
+        self.assertIsNone(unique_top({"a": "1", "b": "2"}))
+
+    async def test_timeout_exit_and_restart_shutdown(self):
+        await self.manager.create(self.key, "1", self.io, self.settings)
+        self.assertIn("退出", await self.manager.leave(self.key, "1"))
+        self.assertNotIn(self.key, self.manager.games)
+        await self.manager.create(self.key, "1", self.io, self.settings)
+        self.now = 60 * 60
+        await self.manager.expire_inactive(self.key)
+        self.assertNotIn(self.key, self.manager.games)
+        self.assertIn("自动结束", self.io.groups[-1])
+        await self.manager.create(self.key, "1", self.io, self.settings)
+        await self.manager.shutdown()
+        self.assertFalse(self.manager.games)
+
+    async def test_stage_timer_and_day_tie(self):
+        game = await self.start()
+        await self.manager._stage_timer(game, "night", 0)
+        self.assertEqual(game.phase, "discussion")
+        await self.manager._stage_timer(game, "discussion", 0)
+        self.assertEqual(game.phase, "vote")
+        players = list(game.alive)
+        await self.manager.vote(self.key, players[0], players[1])
+        await self.manager.vote(self.key, players[2], players[3])
+        await self.manager._stage_timer(game, "vote", 0)
+        self.assertEqual(len(game.alive), 4)
+        self.assertEqual(game.phase, "night")
+
+    async def test_end_releases_group_slot(self):
+        await self.start()
+        self.assertIn("已结束", await self.manager.end(self.key))
+        self.assertNotIn(self.key, self.manager.games)
+        self.assertIn("报名开始", await self.manager.create(self.key, "1", self.io, self.settings))
+
+    async def test_config_and_access_lists(self):
+        self.assertFalse(allowed("1", ["2"], []))
+        self.assertTrue(allowed("1", ["1"], ["1"]))
+        self.assertFalse(allowed("1", [], ["1"]))
+        self.assertTrue(allowed("1", [], []))
+        self.assertTrue(allowed("1", [""], []))
+        with self.assertRaises(ValueError):
+            Settings.from_mapping({"player_count": 4, "wolf_count": 3, "seer_count": 1})
+
+
+class FakeBot:
+    def __init__(self):
+        self.calls = []
+        self.friends = [{"user_id": 42}]
+
+    async def call_action(self, action, **kwargs):
+        self.calls.append((action, kwargs))
+        return self.friends
+
+    async def send_group_msg(self, **kwargs):
+        self.calls.append(("group", kwargs))
+
+    async def send_private_msg(self, **kwargs):
+        self.calls.append(("private", kwargs))
+
+
+class OneBotTests(unittest.IsolatedAsyncioTestCase):
+    async def test_friend_and_send_routing(self):
+        bot = FakeBot()
+        io = OneBotIO(bot, "7", "8")
+        self.assertTrue(await io.is_friend("42"))
+        self.assertFalse(await io.is_friend("43"))
+        await io.group("public")
+        await io.private("42", "secret")
+        self.assertEqual(bot.calls[-1][1]["self_id"], 7)
+        self.assertEqual(bot.calls[-1][1]["user_id"], 42)
+        self.assertEqual(bot.calls[-2][1]["group_id"], 8)
+
+    async def test_mention_segments(self):
+        self.assertEqual(mentioned_user([{"type": "at", "data": {"qq": "42"}}]), "42")
+        self.assertEqual(mentioned_user([{"type": "at", "data": {"qq": "7"}}, {"type": "at", "data": {"qq": "42"}}], "7"), "42")
+        self.assertIsNone(mentioned_user([{"type": "at", "data": {"qq": "42"}}, {"type": "at", "data": {"qq": "43"}}]))
+        self.assertIsNone(mentioned_user([{"type": "text", "data": {"text": "@42"}}]))
+
+    async def test_failed_onebot_result_is_not_treated_as_success(self):
+        bot = FakeBot()
+        bot.friends = {"status": "failed", "retcode": 100, "data": []}
+        with self.assertRaises(RuntimeError):
+            await OneBotIO(bot, "7", "8").is_friend("42")

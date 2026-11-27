@@ -1,0 +1,7 @@
+name: astrbot_plugin_werewolf
+display_name: 狼人杀
+author: Anya
+version: 0.1.0
+desc: 基于 OneBot v11 的群聊狼人杀游戏
+support_platforms:
+  - aiocqhttp

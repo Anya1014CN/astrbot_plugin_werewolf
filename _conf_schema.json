@@ -1,0 +1,13 @@
+{
+  "player_count": {"description": "游戏人数", "type": "int", "default": 4},
+  "wolf_count": {"description": "狼人人数", "type": "int", "default": 1},
+  "seer_count": {"description": "预言家人数", "type": "int", "default": 1},
+  "night_minutes": {"description": "夜间行动时长（分钟）", "type": "int", "default": 3},
+  "discussion_minutes": {"description": "白天讨论时长（分钟）", "type": "int", "default": 5},
+  "vote_minutes": {"description": "白天投票时长（分钟）", "type": "int", "default": 2},
+  "inactivity_minutes": {"description": "无人有效操作自动结束时长（分钟）", "type": "int", "default": 60},
+  "create_whitelist": {"description": "创建指令 QQ 白名单（空表示不限）", "type": "list", "default": []},
+  "create_blacklist": {"description": "创建指令 QQ 黑名单", "type": "list", "default": []},
+  "end_whitelist": {"description": "结束/重置指令 QQ 白名单（空表示不限）", "type": "list", "default": []},
+  "end_blacklist": {"description": "结束/重置指令 QQ 黑名单", "type": "list", "default": []}
+}

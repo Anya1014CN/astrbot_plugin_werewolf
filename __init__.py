@@ -1,0 +1,1 @@
+"""AstrBot Werewolf plugin."""
