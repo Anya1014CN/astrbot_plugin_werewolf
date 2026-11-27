@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 LOG = logging.getLogger(__name__)
 Key = tuple[str, str]
+PHASE_LABELS = {"night": "夜晚", "discussion": "白天讨论", "vote": "白天投票"}
 
 
 class GameIO(Protocol):
@@ -202,7 +203,7 @@ class GameManager:
                 return "本群没有进行中的游戏。"
             if game.phase == "lobby":
                 return f"报名中：{len(game.players)}/{game.settings.player_count} 人。"
-            return f"第 {game.round_number} 天，阶段：{game.phase}；存活 {len(game.alive)} 人。"
+            return f"第 {game.round_number} 天，阶段：{PHASE_LABELS[game.phase]}；存活 {len(game.alive)} 人。"
 
     async def end(self, key: Key) -> str:
         async with self.lock:
@@ -317,9 +318,15 @@ class GameManager:
                 return "目标不在本局存活名单中。"
             game.day_votes[user_id] = target
             self._touch(game)
+            votes = Counter(game.day_votes.values())[target]
+            try:
+                name = await game.io.member_name(target)
+            except Exception:
+                LOG.warning("Could not resolve vote target nickname for %s", target, exc_info=True)
+                name = "群昵称获取失败"
             if len(game.day_votes) == len(game.alive):
                 await self._advance(game)
-            return "投票已记录；阶段截止前可重新投票。"
+            return f"{name}：{votes}票"
 
     async def night_action(self, bot_id: str, user_id: str, role: str, target: str, group_hint: str | None = None) -> str:
         async with self.lock:

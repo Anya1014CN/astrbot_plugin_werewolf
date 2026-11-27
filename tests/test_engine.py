@@ -168,16 +168,31 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stage_timer_and_day_tie(self):
         game = await self.start()
+        self.assertIn("阶段：夜晚", await self.manager.status(self.key))
         await self.manager._stage_timer(game, "night", 0)
         self.assertEqual(game.phase, "discussion")
+        self.assertIn("阶段：白天讨论", await self.manager.status(self.key))
         await self.manager._stage_timer(game, "discussion", 0)
         self.assertEqual(game.phase, "vote")
+        self.assertIn("阶段：白天投票", await self.manager.status(self.key))
         players = list(game.alive)
-        await self.manager.vote(self.key, players[0], players[1])
-        await self.manager.vote(self.key, players[2], players[3])
+        self.assertEqual(await self.manager.vote(self.key, players[0], players[1]), f"群昵称{players[1]}：1票")
+        self.assertEqual(await self.manager.vote(self.key, players[2], players[3]), f"群昵称{players[3]}：1票")
         await self.manager._stage_timer(game, "vote", 0)
         self.assertEqual(len(game.alive), 4)
         self.assertEqual(game.phase, "night")
+
+    async def test_vote_tally_updates_after_changing_vote(self):
+        game = await self.start()
+        await self.manager.advance(self.key)
+        await self.manager.advance(self.key)
+        voters = list(game.alive)
+        target = voters[2]
+        other = voters[1]
+        self.assertEqual(await self.manager.vote(self.key, voters[0], target), f"群昵称{target}：1票")
+        self.assertEqual(await self.manager.vote(self.key, other, target), f"群昵称{target}：2票")
+        self.assertEqual(await self.manager.vote(self.key, voters[0], other), f"群昵称{other}：1票")
+        self.assertEqual(await self.manager.vote(self.key, voters[0], target), f"群昵称{target}：2票")
 
     async def test_end_releases_group_slot(self):
         await self.start()
